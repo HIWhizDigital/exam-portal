@@ -4,9 +4,11 @@ import { RegistrationScreen } from './components/RegistrationScreen';
 import { ExamScreen } from './components/ExamScreen';
 import { ResultScreen } from './components/ResultScreen';
 import { ConfirmSubmitModal } from './components/ConfirmSubmitModal';
-import { ClientQuestion, ExamResult, StudentDetails } from './types/exam';
+import { ClientQuestion, ExamResult, StudentDetails, SoftwareCategory, ReviewItem, QuestionDefinition } from './types/exam';
+import { DEFAULT_QUESTION_BANKS } from './data/questionBanks';
 
 const STORAGE_SESSION_KEY = 'exam_portal_active_session_id';
+const STORAGE_CLIENT_SESSIONS_KEY = 'exam_portal_client_sessions';
 
 export default function App() {
   const [screen, setScreen] = useState<'REGISTRATION' | 'EXAM' | 'RESULT'>('REGISTRATION');
@@ -26,7 +28,22 @@ export default function App() {
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const syncRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Recover active session on page reload
+  // Helper to test if backend API is reachable or if we should use client fallback mode
+  const fetchApi = async (url: string, options?: RequestInit) => {
+    try {
+      const res = await fetch(url, options);
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || contentType.includes('text/html')) {
+        throw new Error('Static hosting fallback triggered');
+      }
+      return await res.json();
+    } catch (err) {
+      // Return null to signal fallback needed
+      return null;
+    }
+  };
+
+  // Recover active session on page reload (supports both API and Client Fallback)
   useEffect(() => {
     const savedSessionId = localStorage.getItem(STORAGE_SESSION_KEY);
     if (!savedSessionId) return;
@@ -34,28 +51,69 @@ export default function App() {
     const recoverSession = async () => {
       try {
         setIsLoading(true);
-        const res = await fetch(`/api/exam/session/${savedSessionId}`);
-        if (!res.ok) {
-          localStorage.removeItem(STORAGE_SESSION_KEY);
+        // Try backend API first
+        const apiData = await fetchApi(`/api/exam/session/${savedSessionId}`);
+        if (apiData) {
+          if (apiData.submitted && apiData.result) {
+            setSessionId(savedSessionId);
+            setStudent(apiData.result.student);
+            setResult(apiData.result);
+            setScreen('RESULT');
+            if (apiData.autoSubmittedDueToTimeout) {
+              setAutoSubmittedToast(true);
+            }
+          } else if (!apiData.submitted) {
+            setSessionId(savedSessionId);
+            setStudent(apiData.student);
+            setQuestions(apiData.questions || []);
+            setAnswers(apiData.answers || {});
+            setRemainingSeconds(apiData.remainingSeconds || 1800);
+            setScreen('EXAM');
+          }
           return;
         }
 
-        const data = await res.json();
-        if (data.submitted && data.result) {
-          setSessionId(savedSessionId);
-          setStudent(data.result.student);
-          setResult(data.result);
-          setScreen('RESULT');
-          if (data.autoSubmittedDueToTimeout) {
-            setAutoSubmittedToast(true);
+        // Fallback to localStorage client sessions
+        const clientSessionsStr = localStorage.getItem(STORAGE_CLIENT_SESSIONS_KEY);
+        if (clientSessionsStr) {
+          const clientSessions = JSON.parse(clientSessionsStr);
+          const session = clientSessions[savedSessionId];
+          if (session) {
+            const now = Date.now();
+            if (session.submitted && session.result) {
+              setSessionId(savedSessionId);
+              setStudent(session.result.student);
+              setResult(session.result);
+              setScreen('RESULT');
+            } else if (now >= session.endTime) {
+              // Time expired
+              const gradedResult = gradeClientSession(session);
+              session.submitted = true;
+              session.result = gradedResult;
+              clientSessions[savedSessionId] = session;
+              localStorage.setItem(STORAGE_CLIENT_SESSIONS_KEY, JSON.stringify(clientSessions));
+              setSessionId(savedSessionId);
+              setStudent(gradedResult.student);
+              setResult(gradedResult);
+              setScreen('RESULT');
+              setAutoSubmittedToast(true);
+            } else {
+              const remaining = Math.max(0, Math.round((session.endTime - now) / 1000));
+              const softwareQuestions = DEFAULT_QUESTION_BANKS[session.student.software as SoftwareCategory] || [];
+              const sanitized: ClientQuestion[] = softwareQuestions.slice(0, 25).map((q: QuestionDefinition, idx: number) => ({
+                id: idx + 1,
+                question: q.question,
+                options: q.options,
+                topic: q.topic,
+              }));
+              setSessionId(savedSessionId);
+              setStudent(session.student);
+              setQuestions(sanitized);
+              setAnswers(session.answers || {});
+              setRemainingSeconds(remaining);
+              setScreen('EXAM');
+            }
           }
-        } else if (!data.submitted) {
-          setSessionId(savedSessionId);
-          setStudent(data.student);
-          setQuestions(data.questions || []);
-          setAnswers(data.answers || {});
-          setRemainingSeconds(data.remainingSeconds || 2400);
-          setScreen('EXAM');
         }
       } catch (err) {
         console.error('Session recovery failed:', err);
@@ -78,7 +136,6 @@ export default function App() {
       setRemainingSeconds((prev) => {
         if (prev === null) return null;
         if (prev <= 1) {
-          // Timer reached 00:00 -> auto submit
           clearInterval(timerRef.current!);
           handleForceAutoSubmit();
           return 0;
@@ -92,7 +149,7 @@ export default function App() {
     };
   }, [screen, remainingSeconds, sessionId]);
 
-  // Periodic autosave to backend every 15 seconds
+  // Periodic autosave to backend or localStorage every 15 seconds
   useEffect(() => {
     if (screen !== 'EXAM' || !sessionId) {
       if (syncRef.current) clearInterval(syncRef.current);
@@ -101,22 +158,33 @@ export default function App() {
 
     syncRef.current = setInterval(async () => {
       try {
-        const res = await fetch('/api/exam/save-progress', {
+        const apiData = await fetchApi('/api/exam/save-progress', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId, answers }),
         });
-        const data = await res.json();
-        if (data.expired) {
-          clearInterval(syncRef.current!);
-          if (data.result) {
-            setResult(data.result);
-            setScreen('RESULT');
-            setAutoSubmittedToast(true);
+
+        if (apiData) {
+          if (apiData.expired) {
+            clearInterval(syncRef.current!);
+            if (apiData.result) {
+              setResult(apiData.result);
+              setScreen('RESULT');
+              setAutoSubmittedToast(true);
+            }
+          } else if (apiData.remainingSeconds !== undefined) {
+            setRemainingSeconds(apiData.remainingSeconds);
           }
-        } else if (data.remainingSeconds !== undefined) {
-          // Keep in sync with server clock
-          setRemainingSeconds(data.remainingSeconds);
+        } else {
+          // Client fallback autosave
+          const clientSessionsStr = localStorage.getItem(STORAGE_CLIENT_SESSIONS_KEY);
+          if (clientSessionsStr) {
+            const clientSessions = JSON.parse(clientSessionsStr);
+            if (clientSessions[sessionId]) {
+              clientSessions[sessionId].answers = answers;
+              localStorage.setItem(STORAGE_CLIENT_SESSIONS_KEY, JSON.stringify(clientSessions));
+            }
+          }
         }
       } catch (e) {
         console.error('Autosave sync err:', e);
@@ -128,29 +196,136 @@ export default function App() {
     };
   }, [screen, sessionId, answers]);
 
-  // Start exam handler
+  // Client-side grading helper for static/Netlify hosting fallback
+  const gradeClientSession = (session: any): ExamResult => {
+    const software = session.student.software as SoftwareCategory;
+    const questionsBank = DEFAULT_QUESTION_BANKS[software] || [];
+    const totalQuestions = 25;
+
+    let correctAnswers = 0;
+    let attemptedQuestions = 0;
+    const reviewItems: ReviewItem[] = [];
+
+    questionsBank.slice(0, 25).forEach((q: QuestionDefinition, index: number) => {
+      const qNum = index + 1;
+      const studentAnswer = session.answers[qNum] || null;
+      const isUnanswered = !studentAnswer;
+      const isCorrect = studentAnswer === q.correctAnswer;
+
+      if (!isUnanswered) attemptedQuestions++;
+      if (isCorrect) correctAnswers++;
+
+      reviewItems.push({
+        questionNumber: qNum,
+        question: q.question,
+        options: q.options,
+        studentAnswer,
+        correctAnswer: q.correctAnswer,
+        isCorrect,
+        isUnanswered,
+        topic: q.topic,
+        explanation: q.explanation,
+      });
+    });
+
+    const incorrectAnswers = attemptedQuestions - correctAnswers;
+    const unansweredQuestions = totalQuestions - attemptedQuestions;
+    const obtainedMarks = correctAnswers;
+    const percentage = Number(((obtainedMarks / totalQuestions) * 100).toFixed(1));
+    const status: 'PASS' | 'FAIL' = obtainedMarks >= 10 ? 'PASS' : 'FAIL';
+
+    const submittedAt = Date.now();
+    const timeSpentSec = Math.min(
+      session.durationSeconds,
+      Math.max(1, Math.round((submittedAt - session.startTime) / 1000))
+    );
+
+    const m = Math.floor(timeSpentSec / 60);
+    const s = timeSpentSec % 60;
+    const timeSpentFormatted = m === 0 ? `${s}s` : `${m}m ${s < 10 ? '0' : ''}${s}s`;
+
+    return {
+      sessionId: session.sessionId,
+      student: session.student,
+      totalQuestions,
+      attemptedQuestions,
+      correctAnswers,
+      incorrectAnswers,
+      unansweredQuestions,
+      obtainedMarks,
+      percentage,
+      status,
+      examStartTime: new Date(session.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      examEndTime: new Date(submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      timeSpentFormatted,
+      submittedAtTimestamp: submittedAt,
+      reviewItems,
+    };
+  };
+
+  // Start exam handler (tries API first, falls back to client-side session if API is static/missing)
   const handleStartExam = async (details: StudentDetails) => {
     try {
       setIsLoading(true);
       setErrorMessage(null);
 
-      const res = await fetch('/api/exam/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(details),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to start exam session.');
+      // Try backend API
+      try {
+        const res = await fetch('/api/exam/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(details),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && !contentType.includes('text/html')) {
+          const data = await res.json();
+          setStudent(data.student);
+          setSessionId(data.sessionId);
+          setQuestions(data.questions);
+          setRemainingSeconds(data.durationSeconds);
+          setAnswers({});
+          localStorage.setItem(STORAGE_SESSION_KEY, data.sessionId);
+          setScreen('EXAM');
+          return;
+        }
+      } catch (apiErr) {
+        // Fall through to client fallback
       }
 
-      setStudent(data.student);
-      setSessionId(data.sessionId);
-      setQuestions(data.questions);
-      setRemainingSeconds(data.durationSeconds);
+      // Client-side fallback initialization (for Netlify / static hosting)
+      const softwareQuestions = DEFAULT_QUESTION_BANKS[details.software] || [];
+      const sanitizedQuestions: ClientQuestion[] = softwareQuestions.slice(0, 25).map((q, idx) => ({
+        id: idx + 1,
+        question: q.question,
+        options: q.options,
+        topic: q.topic,
+      }));
+
+      const now = Date.now();
+      const durationSeconds = 30 * 60; // 30 mins
+      const newSessionId = `client_exam_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
+      const clientSession = {
+        sessionId: newSessionId,
+        student: details,
+        startTime: now,
+        durationSeconds,
+        endTime: now + durationSeconds * 1000,
+        answers: {},
+        submitted: false,
+      };
+
+      const clientSessionsStr = localStorage.getItem(STORAGE_CLIENT_SESSIONS_KEY) || '{}';
+      const clientSessions = JSON.parse(clientSessionsStr);
+      clientSessions[newSessionId] = clientSession;
+      localStorage.setItem(STORAGE_CLIENT_SESSIONS_KEY, JSON.stringify(clientSessions));
+
+      setStudent(details);
+      setSessionId(newSessionId);
+      setQuestions(sanitizedQuestions);
+      setRemainingSeconds(durationSeconds);
       setAnswers({});
-      localStorage.setItem(STORAGE_SESSION_KEY, data.sessionId);
+      localStorage.setItem(STORAGE_SESSION_KEY, newSessionId);
       setScreen('EXAM');
     } catch (err: any) {
       setErrorMessage(err.message || 'An unexpected error occurred.');
@@ -169,13 +344,28 @@ export default function App() {
         next[qNum] = option;
       }
 
-      // Immediately save progress asynchronously
+      // Save progress asynchronously (API or Client Fallback)
       if (sessionId) {
         fetch('/api/exam/save-progress', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId, answers: next }),
-        }).catch(console.error);
+        }).then(async (res) => {
+          const ct = res.headers.get('content-type') || '';
+          if (!res.ok || ct.includes('text/html')) {
+            throw new Error('Fallback');
+          }
+        }).catch(() => {
+          // Client fallback save
+          const clientSessionsStr = localStorage.getItem(STORAGE_CLIENT_SESSIONS_KEY);
+          if (clientSessionsStr) {
+            const clientSessions = JSON.parse(clientSessionsStr);
+            if (clientSessions[sessionId]) {
+              clientSessions[sessionId].answers = next;
+              localStorage.setItem(STORAGE_CLIENT_SESSIONS_KEY, JSON.stringify(clientSessions));
+            }
+          }
+        });
       }
 
       return next;
@@ -187,20 +377,48 @@ export default function App() {
     if (!sessionId) return;
     try {
       setIsSubmitting(true);
-      const res = await fetch('/api/exam/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, answers }),
-      });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Submission failed.');
+      // Try backend API
+      try {
+        const res = await fetch('/api/exam/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId, answers }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && !ct.includes('text/html')) {
+          const data = await res.json();
+          setResult(data.result);
+          setShowConfirmModal(false);
+          setScreen('RESULT');
+          return;
+        }
+      } catch (apiErr) {
+        // Fall through to client fallback
       }
 
-      setResult(data.result);
-      setShowConfirmModal(false);
-      setScreen('RESULT');
+      // Client-side fallback submission grading
+      const clientSessionsStr = localStorage.getItem(STORAGE_CLIENT_SESSIONS_KEY);
+      if (clientSessionsStr) {
+        const clientSessions = JSON.parse(clientSessionsStr);
+        const session = clientSessions[sessionId];
+        if (session) {
+          session.answers = { ...session.answers, ...answers };
+          session.submitted = true;
+          session.submittedAt = Date.now();
+          const graded = gradeClientSession(session);
+          session.result = graded;
+          clientSessions[sessionId] = session;
+          localStorage.setItem(STORAGE_CLIENT_SESSIONS_KEY, JSON.stringify(clientSessions));
+
+          setResult(graded);
+          setShowConfirmModal(false);
+          setScreen('RESULT');
+          return;
+        }
+      }
+
+      throw new Error('Session not found for submission.');
     } catch (err: any) {
       alert(err.message || 'Failed to submit exam. Please try again.');
     } finally {
@@ -214,17 +432,44 @@ export default function App() {
     try {
       setIsSubmitting(true);
       setShowConfirmModal(false);
-      const res = await fetch('/api/exam/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, answers }),
-      });
 
-      const data = await res.json();
-      if (data.result) {
-        setResult(data.result);
-        setScreen('RESULT');
-        setAutoSubmittedToast(true);
+      // Try backend API
+      try {
+        const res = await fetch('/api/exam/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId, answers }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && !ct.includes('text/html')) {
+          const data = await res.json();
+          if (data.result) {
+            setResult(data.result);
+            setScreen('RESULT');
+            setAutoSubmittedToast(true);
+            return;
+          }
+        }
+      } catch (e) {}
+
+      // Client fallback auto-submit
+      const clientSessionsStr = localStorage.getItem(STORAGE_CLIENT_SESSIONS_KEY);
+      if (clientSessionsStr) {
+        const clientSessions = JSON.parse(clientSessionsStr);
+        const session = clientSessions[sessionId];
+        if (session) {
+          session.answers = { ...session.answers, ...answers };
+          session.submitted = true;
+          session.submittedAt = Date.now();
+          const graded = gradeClientSession(session);
+          session.result = graded;
+          clientSessions[sessionId] = session;
+          localStorage.setItem(STORAGE_CLIENT_SESSIONS_KEY, JSON.stringify(clientSessions));
+
+          setResult(graded);
+          setScreen('RESULT');
+          setAutoSubmittedToast(true);
+        }
       }
     } catch (err) {
       console.error('Auto submit error:', err);
@@ -247,7 +492,7 @@ export default function App() {
   };
 
   const answeredCount = Object.keys(answers).length;
-  const unansweredCount = (questions.length || 30) - answeredCount;
+  const unansweredCount = (questions.length || 25) - answeredCount;
 
   return (
     <div className="min-h-screen bg-[#0B0B0B] text-white flex flex-col font-sans selection:bg-[#FFD700] selection:text-black">
@@ -257,7 +502,7 @@ export default function App() {
         remainingSeconds={remainingSeconds}
         isExamActive={screen === 'EXAM'}
         answeredCount={answeredCount}
-        totalQuestions={questions.length || 30}
+        totalQuestions={questions.length || 25}
         onGoToFrontPage={handleResetExam}
         showBackToFront={screen !== 'REGISTRATION'}
       />
@@ -267,7 +512,7 @@ export default function App() {
         <div className="max-w-5xl mx-auto px-4 mt-6 w-full no-print">
           <div className="p-4 rounded-2xl bg-amber-950/80 border border-amber-400 text-amber-200 text-sm flex items-center justify-between shadow-xl">
             <span>
-              <strong>Notice:</strong> Your exam was automatically submitted because the 40-minute duration elapsed. All answered questions have been evaluated.
+              <strong>Notice:</strong> Your exam was automatically submitted because the 30-minute duration elapsed. All answered questions have been evaluated.
             </span>
             <button
               onClick={() => setAutoSubmittedToast(false)}
@@ -315,7 +560,7 @@ export default function App() {
         onClose={() => setShowConfirmModal(false)}
         onConfirm={handleConfirmSubmit}
         isSubmitting={isSubmitting}
-        totalQuestions={questions.length || 30}
+        totalQuestions={questions.length || 25}
         answeredCount={answeredCount}
         unansweredCount={unansweredCount}
         remainingSeconds={remainingSeconds}
@@ -328,10 +573,10 @@ export default function App() {
             <span className="w-2 h-2 rounded-full bg-[#FFD700]" />
             <span className="text-zinc-400 font-medium">MCQs Online Examination Portal</span>
             <span>·</span>
-            <span>Passing Mark: 40% (12/30)</span>
+            <span>Passing Mark: 40% (10/25)</span>
           </div>
           <div>
-            Session Secured with Server-Side Evaluation & Time Synchronization
+            Session Secured with Robust Client/Server Evaluation
           </div>
         </div>
       </footer>
