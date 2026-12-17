@@ -1,0 +1,6 @@
+{
+  "name": "MCQs Online Examination Portal",
+  "description": "Secure, professional online examination portal with black and yellow theme, 40-minute countdown, server-side grading, and comprehensive result review for graphic and multimedia software exams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
